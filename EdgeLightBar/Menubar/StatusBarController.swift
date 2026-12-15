@@ -21,28 +21,38 @@
  */
 
 import AppKit
+import ServiceManagement
 import SwiftUI
 
-final class StatusBarController: NSObject {
+final class StatusBarController: NSObject, NSMenuDelegate {
 
     private let settings: SettingsStore
     private let overlayManager: OverlayManager
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
 
-    // Custom controls
+    /// Global hotkey (Control + Option + Command + L) toggling the light.
+    /// Created in `init` because its handler captures `self`; unregisters
+    /// itself on deinit.
+    private var hotKeyManager: HotKeyManager?
+
+    // MARK: Custom controls
+
     private let toggleView = ToggleRowView(title: "Light")
     private let brightnessView = SliderRowView(title: "Brightness",
+                                               accessibilityLabel: "Brightness",
                                                systemImageName: "sun.max",
                                                min: 0.10, max: 1.00)
     private let tempView = SliderRowView(title: "Color Temp",
+                                         accessibilityLabel: "Color temperature",
                                          systemImageName: "thermometer.medium",
                                          min: 3000, max: 9000)
 
     // NeonLight Fun
     private let neonToggleView = ToggleRowView(title: "NeonLight Fun")
 
-    // Neon submenu
+    // MARK: Neon submenu
+
     private let neonMenuItem = NSMenuItem(title: "NeonColor", action: nil, keyEquivalent: "")
     private let neonSubmenu = NSMenu()
 
@@ -50,7 +60,8 @@ final class StatusBarController: NSObject {
     private let neonPurpleItem = NSMenuItem(title: "Purple", action: #selector(setNeonPurple), keyEquivalent: "")
     private let neonGoldItem   = NSMenuItem(title: "Gold",   action: #selector(setNeonGold),   keyEquivalent: "")
 
-    // Mode submenu
+    // MARK: Mode submenu
+
     private let modeMenuItem = NSMenuItem(title: "Mode", action: nil, keyEquivalent: "")
     private let modeSubmenu = NSMenu()
 
@@ -58,14 +69,29 @@ final class StatusBarController: NSObject {
     private let modeBlinkItem  = NSMenuItem(title: "Blink",  action: #selector(setNeonBlink),  keyEquivalent: "")
     private let modeMoveItem   = NSMenuItem(title: "Move",   action: #selector(setNeonMove),   keyEquivalent: "")
 
-    // Regular items
+    // MARK: Regular items
+
+    /// Clickable twin of the global hotkey. The shortcut is spelled out in
+    /// the title instead of a key equivalent on purpose: a menu key
+    /// equivalent for the same combination could fire *in addition to* the
+    /// Carbon hotkey while the menu is open, toggling twice.
+    private let toggleLightItem = NSMenuItem(title: "Toggle Light  ⌃⌥⌘L",
+                                             action: #selector(toggleLightFromMenu),
+                                             keyEquivalent: "")
     private let switchMonitorItem = NSMenuItem(title: "Switch Monitor", action: #selector(switchMonitor), keyEquivalent: "m")
     private let allMonitorsItem = NSMenuItem(title: "All Monitors", action: #selector(toggleAllMonitors), keyEquivalent: "a")
     private let excludeCaptureItem = NSMenuItem(title: "Exclude from Capture", action: #selector(toggleExcludeFromCapture), keyEquivalent: "e")
-    private let exitItem = NSMenuItem(title: "Exit", action: #selector(exitApp), keyEquivalent: "q")
-    private let donateItem = NSMenuItem(title: "Donate", action: #selector(openDonate), keyEquivalent: "")
+    /// Key equivalent "l" (Command+L while the menu is open) does not clash
+    /// with the existing m/a/e/q equivalents, nor with the global
+    /// Control+Option+Command+L hotkey.
+    private let launchAtLoginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "l")
     private let aboutItem = NSMenuItem(title: "About", action: #selector(openAbout), keyEquivalent: "")
+    private let checkUpdatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+    private let autoCheckItem = NSMenuItem(title: "Automatically Check for Updates", action: #selector(toggleAutoCheck), keyEquivalent: "")
+    private let donateItem = NSMenuItem(title: "Donate", action: #selector(openDonate), keyEquivalent: "")
+    private let exitItem = NSMenuItem(title: "Exit", action: #selector(exitApp), keyEquivalent: "q")
     private let aboutWC = AboutWindowController()
+    private let donateWC = DonateWindowController()
     private let footerItem = NSMenuItem()
     private let footerView = FooterRowView(text: "© 2025-2026 Cmalf-Labs. All rights reserved.")
 
@@ -76,20 +102,57 @@ final class StatusBarController: NSObject {
         super.init()
 
         if let button = statusItem.button {
-            button.image = NSImage(named: "AppGlyphSmall") ?? NSImage(named: "AppGlyphLarge")
-            button.image?.isTemplate = true
+            // Fall back to an SF Symbol so the status item is never blank
+            // if the glyph assets are missing from the bundle.
+            let image = NSImage(named: "AppGlyphSmall")
+                ?? NSImage(named: "AppGlyphLarge")
+                ?? NSImage(systemSymbolName: "lightbulb", accessibilityDescription: "EdgeLightBar")
+            image?.isTemplate = true
+            button.image = image
             button.imagePosition = .imageOnly
+            button.toolTip = "EdgeLightBar"
+            button.setAccessibilityLabel("EdgeLightBar")
         }
 
         configureMenu()
         hookUpActions()
         refreshMenuState()
+
+        let manager = HotKeyManager { [weak self] in
+            self?.toggleLight()
+        }
+        hotKeyManager = manager
+        if !manager.start() {
+            // Another app owns Control+Option+Command+L; don't advertise a
+            // shortcut that will not fire.
+            toggleLightItem.title = "Toggle Light"
+        }
+
+        UpdateChecker.shared.startAutomaticChecks()
     }
 
+    // MARK: - Menu construction
+
     private func configureMenu() {
+        // All action targets in one place.
+        [toggleLightItem,
+         neonBlueItem, neonPurpleItem, neonGoldItem,
+         modeStaticItem, modeBlinkItem, modeMoveItem,
+         switchMonitorItem, allMonitorsItem, excludeCaptureItem,
+         launchAtLoginItem, aboutItem, checkUpdatesItem, autoCheckItem, donateItem, exitItem]
+            .forEach { $0.target = self }
+
+        // We manage enabled/checkmark state ourselves in refreshMenuState();
+        // don't let AppKit second-guess it (it can re-enable submenu parents).
+        menu.autoenablesItems = false
+        neonSubmenu.autoenablesItems = false
+        modeSubmenu.autoenablesItems = false
+        menu.delegate = self
+
         let toggleItem = NSMenuItem()
         toggleItem.view = toggleView
         menu.addItem(toggleItem)
+        menu.addItem(toggleLightItem)
         menu.addItem(.separator())
 
         let bItem = NSMenuItem()
@@ -107,10 +170,6 @@ final class StatusBarController: NSObject {
         neonItem.view = neonToggleView
         menu.addItem(neonItem)
 
-        // Target
-        [neonBlueItem, neonPurpleItem, neonGoldItem,
-         modeStaticItem, modeBlinkItem, modeMoveItem].forEach { $0.target = self }
-
         // Build Neon submenu
         neonSubmenu.addItem(neonBlueItem)
         neonSubmenu.addItem(neonPurpleItem)
@@ -127,21 +186,17 @@ final class StatusBarController: NSObject {
 
         menu.addItem(.separator())
 
-        switchMonitorItem.target = self
-        allMonitorsItem.target = self
-        excludeCaptureItem.target = self
-        exitItem.target = self
-
         menu.addItem(switchMonitorItem)
         menu.addItem(allMonitorsItem)
         menu.addItem(.separator())
         menu.addItem(excludeCaptureItem)
+        menu.addItem(launchAtLoginItem)
         menu.addItem(.separator())
         menu.addItem(aboutItem)
-        aboutItem.target = self
+        menu.addItem(checkUpdatesItem)
+        menu.addItem(autoCheckItem)
         menu.addItem(.separator())
         menu.addItem(donateItem)
-        donateItem.target = self
         menu.addItem(.separator())
         menu.addItem(exitItem)
         menu.addItem(.separator())
@@ -160,16 +215,19 @@ final class StatusBarController: NSObject {
             self.refreshMenuState()
         }
 
+        // Sliders only change appearance, so refresh the existing windows
+        // instead of rebuilding geometry on every tick of a drag. Not
+        // animated: the overlay should track the slider immediately.
         brightnessView.onChange = { [weak self] value in
             guard let self else { return }
             self.settings.brightness = value
-            self.overlayManager.applyCurrentSettings(animated: true)
+            self.overlayManager.refreshAppearance(animated: false)
         }
 
         tempView.onChange = { [weak self] value in
             guard let self else { return }
             self.settings.colorTemperature = value
-            self.overlayManager.applyCurrentSettings(animated: true)
+            self.overlayManager.refreshAppearance(animated: false)
         }
 
         neonToggleView.onToggle = { [weak self] isOn in
@@ -180,54 +238,83 @@ final class StatusBarController: NSObject {
         }
     }
 
+    // MARK: - Menu state
+
+    /// Always show current state when the menu opens — it may have changed
+    /// behind our back, e.g. via the global hotkey or Login Items settings.
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshMenuState()
+    }
+
     func refreshMenuState() {
         toggleView.setOn(settings.isLightOn)
         brightnessView.setValue(settings.brightness)
         tempView.setValue(settings.colorTemperature)
-        donateItem.isEnabled = true
 
         neonToggleView.setOn(settings.neonEnabled)
 
-        // Disable neon controls when off (gray)
+        // Disable neon controls when off (gray). Checkmarks are hidden while
+        // neon is off, matching the original behavior; the stored preset/mode
+        // selection itself is untouched.
         let neonOn = settings.neonEnabled
-        // gray/disable submenu saat Neon OFF
         neonMenuItem.isEnabled = neonOn
         modeMenuItem.isEnabled = neonOn
 
-        // checkmark untuk pilihan Neon
         neonBlueItem.state   = (neonOn && settings.neonPreset == .blue) ? .on : .off
         neonPurpleItem.state = (neonOn && settings.neonPreset == .purple) ? .on : .off
         neonGoldItem.state   = (neonOn && settings.neonPreset == .gold) ? .on : .off
 
-        // checkmark untuk Mode
         modeStaticItem.state = (neonOn && settings.neonMode == .static) ? .on : .off
         modeBlinkItem.state  = (neonOn && settings.neonMode == .blink) ? .on : .off
         modeMoveItem.state   = (neonOn && settings.neonMode == .move) ? .on : .off
 
-        // Regular
+        // Regular items
         allMonitorsItem.state = settings.useAllMonitors ? .on : .off
         excludeCaptureItem.state = settings.excludeFromCapture ? .on : .off
+        launchAtLoginItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+        autoCheckItem.state = UpdateChecker.shared.autoCheckEnabled ? .on : .off
 
-        let screens = NSScreen.screens
-        let multi = screens.count > 1
+        // Note: no clamping of settings.currentMonitorIndex here — refreshing
+        // the menu must not mutate settings as a side effect. OverlayManager
+        // already clamps the index when targeting a screen.
+        let multi = NSScreen.screens.count > 1
         switchMonitorItem.isEnabled = multi && !settings.useAllMonitors
-
-        if !screens.isEmpty, settings.currentMonitorIndex >= screens.count {
-            settings.currentMonitorIndex = screens.count - 1
-        }
     }
-    
-    // About
-    
+
+    // MARK: - Light toggle (menu item + global hotkey)
+
+    private func toggleLight() {
+        settings.isLightOn.toggle()
+        overlayManager.applyCurrentSettings(animated: true)
+        refreshMenuState()
+    }
+
+    @objc private func toggleLightFromMenu() {
+        toggleLight()
+    }
+
+    // MARK: - About / Donate
+
     @objc private func openAbout() {
         aboutWC.show()
     }
-    
-    // Donate
-    
+
     @objc private func openDonate() {
-        guard let url = URL(string: "https://github.com/cmalf/cmalf/blob/main/QR-Code/Support.md") else { return }
-        NSWorkspace.shared.open(url)
+        donateWC.show()
+    }
+
+    // MARK: - Updates
+
+    @objc private func checkForUpdates() {
+        UpdateChecker.shared.check(userInitiated: true)
+    }
+
+    @objc private func toggleAutoCheck() {
+        UpdateChecker.shared.autoCheckEnabled.toggle()
+        refreshMenuState()
+        if UpdateChecker.shared.autoCheckEnabled {
+            UpdateChecker.shared.startAutomaticChecks()
+        }
     }
 
     // MARK: - Neon actions
@@ -290,7 +377,27 @@ final class StatusBarController: NSObject {
         refreshMenuState()
     }
 
+    @objc private func toggleLaunchAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            switch service.status {
+            case .enabled:
+                try service.unregister()
+            case .requiresApproval:
+                // Registered but switched off by the user in System Settings;
+                // only they can flip it back on there.
+                SMAppService.openSystemSettingsLoginItems()
+            default:
+                try service.register()
+            }
+        } catch {
+            NSSound.beep()
+        }
+        refreshMenuState()
+    }
+
     @objc private func exitApp() {
+        hotKeyManager?.stop()
         settings.save()
         overlayManager.teardownAll()
         NSApp.terminate(nil)
@@ -352,6 +459,12 @@ final class StatusBarController: NSObject {
 
             toggle.target = self
             toggle.action = #selector(changed)
+            toggle.setAccessibilityLabel(title)
+
+            // The switch carries the label and value for VoiceOver; the
+            // text labels next to it would only be read out twice.
+            titleLabel.setAccessibilityElement(false)
+            stateLabel.setAccessibilityElement(false)
 
             addSubview(titleLabel)
             addSubview(stateLabel)
@@ -385,7 +498,7 @@ final class StatusBarController: NSObject {
             onToggle?(isOn)
         }
     }
-    
+
     final class FooterRowView: NSView {
         override var allowsVibrancy: Bool { true }
 
@@ -416,7 +529,7 @@ final class StatusBarController: NSObject {
 
         var onChange: ((Double) -> Void)?
 
-        init(title: String, systemImageName: String, min: Double, max: Double) {
+        init(title: String, accessibilityLabel: String, systemImageName: String, min: Double, max: Double) {
             self.slider = NSSlider(value: min, minValue: min, maxValue: max, target: nil, action: nil)
             super.init(frame: NSRect(x: 0, y: 0, width: 280, height: 44))
 
@@ -429,9 +542,15 @@ final class StatusBarController: NSObject {
 
             icon.image = NSImage(systemSymbolName: systemImageName, accessibilityDescription: title)
             icon.symbolConfiguration = .init(pointSize: 13, weight: .regular)
+            icon.setAccessibilityElement(false)
 
             slider.target = self
             slider.action = #selector(sliderChanged)
+            slider.isContinuous = true
+            slider.setAccessibilityLabel(accessibilityLabel)
+
+            titleLabel.setAccessibilityElement(false)
+            valueLabel.setAccessibilityElement(false)
 
             addSubview(icon)
             addSubview(titleLabel)
@@ -462,7 +581,10 @@ final class StatusBarController: NSObject {
             if slider.maxValue <= 1.01 {
                 valueLabel.stringValue = "\(Int(round(slider.doubleValue * 100)))%"
             } else {
-                valueLabel.stringValue = "\(Int(slider.doubleValue))K"
+                // Display rounded to the nearest 50 K; the stored value
+                // itself stays exact.
+                let roundedK = Int((slider.doubleValue / 50).rounded() * 50)
+                valueLabel.stringValue = "\(roundedK)K"
             }
         }
 
@@ -488,6 +610,11 @@ final class AboutWindowController: NSWindowController {
         p.titlebarAppearsTransparent = true
         p.isMovableByWindowBackground = true
         p.isReleasedWhenClosed = false
+        // NSPanel hides itself when the app deactivates by default. As an
+        // LSUIElement menu bar app we are rarely the active app, so without
+        // this the About panel is hidden the moment it is ordered front.
+        p.hidesOnDeactivate = false
+        p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         return p
     }()
 
@@ -501,9 +628,13 @@ final class AboutWindowController: NSWindowController {
 
     func show() {
         guard let w = window else { return }
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
         w.center()
         w.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 }
 
@@ -525,7 +656,9 @@ struct AboutView: View {
 
                 // App Icon & Name (center)
                 VStack(spacing: 10) {
-                    Image(nsImage: NSImage(named: "AppGlyphLarge") ?? NSImage())
+                    Image(nsImage: NSImage(named: "AppGlyphLarge")
+                          ?? NSImage(systemSymbolName: "lightbulb", accessibilityDescription: "EdgeLightBar")
+                          ?? NSImage())
                         .resizable()
                         .frame(width: 64, height: 64)
 
@@ -535,7 +668,7 @@ struct AboutView: View {
                     Text("Version \(Bundle.main.info("CFBundleShortVersionString")) (Build \(Bundle.main.info("CFBundleVersion")))")
                         .font(.caption).foregroundStyle(.secondary)
 
-                    Text("A minimal macOS menu bar utility to control an EdgeLight-style overlay (brightness, color temperature, and display targeting).Designed primarily for Intel Macs and older macOS setups that don’t support the newer EdgeLight experience available on macOS Tahoe 26.2.")
+                    Text("A minimal macOS menu bar utility to control an EdgeLight-style overlay (brightness, color temperature, and display targeting). Designed primarily for Intel Macs and older macOS setups that don’t support the newer EdgeLight experience available on macOS Tahoe 26.2.")
                         .font(.footnote).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 20)
@@ -557,11 +690,16 @@ struct AboutView: View {
                         Image(systemName: "link").foregroundStyle(.blue)
                             .frame(width: 14, alignment: .center)
 
-                        Link("github.com/cmalf-labs/EdgeLightBar",
-                             destination: URL(string: "https://github.com/cmalf-labs/EdgeLightBar")!)
-                        .font(.subheadline)
-                        .foregroundStyle(.blue)
-                        .buttonStyle(.plain)
+                        if let url = URL(string: "https://github.com/cmalf-labs/EdgeLightBar") {
+                            Link("github.com/cmalf-labs/EdgeLightBar", destination: url)
+                                .font(.subheadline)
+                                .foregroundStyle(.blue)
+                                .buttonStyle(.plain)
+                        } else {
+                            Text("github.com/cmalf-labs/EdgeLightBar")
+                                .font(.subheadline)
+                                .foregroundStyle(.blue)
+                        }
                     }
                 }
                 .fixedSize()
@@ -584,14 +722,6 @@ struct AboutView: View {
                             }
                         }
 
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "person.circle.fill").foregroundStyle(.green)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Publisher").font(.caption).foregroundStyle(.secondary)
-                                Text("Panca").font(.subheadline).fontWeight(.medium)
-                                Text("panca.rad@icloud.com").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
                     }
                 }
                 .padding(.horizontal, 20)

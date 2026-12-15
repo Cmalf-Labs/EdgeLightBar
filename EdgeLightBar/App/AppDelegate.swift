@@ -26,19 +26,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let settings = SettingsStore()
     private lazy var overlayManager = OverlayManager(settings: settings)
-    private var statusBarController: StatusBarController!
+    private var statusBarController: StatusBarController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Menubar-only
         NSApp.setActivationPolicy(.accessory)
 
-        statusBarController = StatusBarController(settings: settings, overlayManager: overlayManager)
+        let controller = StatusBarController(settings: settings, overlayManager: overlayManager)
+        statusBarController = controller
         overlayManager.applyCurrentSettings(animated: false)
-        statusBarController.refreshMenuState()
+        controller.refreshMenuState()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         settings.save()
         overlayManager.teardownAll()
+    }
+
+    // Accessory menu-bar app: closing the About window (the only normal
+    // window) must never quit the app. This is already the default for
+    // the accessory activation policy, but explicit beats relying on it.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
     }
 }

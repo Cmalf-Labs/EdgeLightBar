@@ -30,12 +30,21 @@ final class EdgeLightWindow: NSWindow {
     init(frame: CGRect) {
         super.init(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
 
+        // OverlayManager owns windows via ARC and calls close() on
+        // teardown; the default releasedWhenClosed = true would
+        // over-release under ARC.
+        isReleasedWhenClosed = false
+
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
         ignoresMouseEvents = true
         level = .statusBar
 
+        // Deliberately no .transient: transient windows are hidden when
+        // the owning app is not active, and this accessory app is almost
+        // never active — the ring would vanish. .stationary already
+        // keeps it out of Exposé / Space-switch animation.
         collectionBehavior = [
             .canJoinAllSpaces,
             .fullScreenAuxiliary,
@@ -57,14 +66,24 @@ final class EdgeLightWindow: NSWindow {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        let sizeChanged = frameRect.size != frame.size
         super.setFrame(frameRect, display: flag)
-        if let cv = contentView {
-            glowView.frame = cv.bounds
-            glowView.needsLayout = true
-        }
+        // Origin-only moves (display rearrangement) don't change the
+        // ring geometry; only a size change needs a relayout.
+        guard sizeChanged, let cv = contentView else { return }
+        glowView.frame = cv.bounds
+        glowView.needsLayout = true
     }
 
     func update(contentInsets: NSEdgeInsets) {
+        // EdgeLightView.contentInsets also guards, but skipping here
+        // avoids the redundant needsLayout on every rebuild.
+        let current = glowView.contentInsets
+        guard current.top != contentInsets.top
+                || current.left != contentInsets.left
+                || current.bottom != contentInsets.bottom
+                || current.right != contentInsets.right
+        else { return }
         glowView.contentInsets = contentInsets
         glowView.needsLayout = true
     }

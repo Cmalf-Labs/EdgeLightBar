@@ -52,17 +52,38 @@ final class SettingsStore {
 
     private let defaults: UserDefaults
 
-    var isLightOn: Bool { didSet { save() } }
-    var brightness: Double { didSet { brightness = Self.clamp(brightness, 0.10, 1.00); save() } }
-    var colorTemperature: Double { didSet { colorTemperature = Self.clamp(colorTemperature, 3000, 9000); save() } }
-    var useAllMonitors: Bool { didSet { save() } }
-    var currentMonitorIndex: Int { didSet { currentMonitorIndex = max(0, currentMonitorIndex); save() } }
-    var excludeFromCapture: Bool { didSet { save() } }
+    // Coalesced-save state: property sets only mark dirty and schedule
+    // one write on the next main-runloop pass, so a slider drag doesn't
+    // write all 9 keys per tick. save() flushes synchronously.
+    private var savePending = false
+
+    var isLightOn: Bool { didSet { scheduleSave() } }
+    var brightness: Double {
+        didSet {
+            // NaN/±∞ would slip through min/max clamping and poison
+            // every later read; fall back to the previous value.
+            brightness = brightness.isFinite
+                ? Self.clamp(brightness, 0.10, 1.00)
+                : (oldValue.isFinite ? oldValue : 0.55)
+            scheduleSave()
+        }
+    }
+    var colorTemperature: Double {
+        didSet {
+            colorTemperature = colorTemperature.isFinite
+                ? Self.clamp(colorTemperature, 3000, 9000)
+                : (oldValue.isFinite ? oldValue : 6500)
+            scheduleSave()
+        }
+    }
+    var useAllMonitors: Bool { didSet { scheduleSave() } }
+    var currentMonitorIndex: Int { didSet { currentMonitorIndex = max(0, currentMonitorIndex); scheduleSave() } }
+    var excludeFromCapture: Bool { didSet { scheduleSave() } }
 
     // NeonLight Fun
-    var neonEnabled: Bool { didSet { save() } }
-    var neonPresetRaw: Int { didSet { neonPresetRaw = max(0, min(neonPresetRaw, 2)); save() } }
-    var neonModeRaw: Int { didSet { neonModeRaw = max(0, min(neonModeRaw, 2)); save() } }
+    var neonEnabled: Bool { didSet { scheduleSave() } }
+    var neonPresetRaw: Int { didSet { neonPresetRaw = max(0, min(neonPresetRaw, 2)); scheduleSave() } }
+    var neonModeRaw: Int { didSet { neonModeRaw = max(0, min(neonModeRaw, 2)); scheduleSave() } }
 
     var neonPreset: NeonPreset {
         get { NeonPreset(rawValue: neonPresetRaw) ?? .blue }
@@ -78,19 +99,47 @@ final class SettingsStore {
         self.defaults = defaults
 
         self.isLightOn = defaults.object(forKey: Keys.isLightOn) as? Bool ?? false
-        self.brightness = Self.clamp(defaults.object(forKey: Keys.brightness) as? Double ?? 0.55, 0.10, 1.00)
-        self.colorTemperature = Self.clamp(defaults.object(forKey: Keys.colorTemperature) as? Double ?? 6500, 3000, 9000)
+        self.brightness = Self.sanitized(
+            defaults.object(forKey: Keys.brightness) as? Double ?? 0.55,
+            fallback: 0.55, 0.10, 1.00
+        )
+        self.colorTemperature = Self.sanitized(
+            defaults.object(forKey: Keys.colorTemperature) as? Double ?? 6500,
+            fallback: 6500, 3000, 9000
+        )
         self.useAllMonitors = defaults.object(forKey: Keys.useAllMonitors) as? Bool ?? false
         self.currentMonitorIndex = max(0, defaults.object(forKey: Keys.currentMonitorIndex) as? Int ?? 0)
         self.excludeFromCapture = defaults.object(forKey: Keys.excludeFromCapture) as? Bool ?? false
 
-        // Neon defaults
+        // Neon defaults (clamped on load too, same as in didSet, so a
+        // hand-edited / future-version defaults value can't leak an
+        // out-of-range raw value into save()).
         self.neonEnabled = defaults.object(forKey: Keys.neonEnabled) as? Bool ?? false
-        self.neonPresetRaw = defaults.object(forKey: Keys.neonPreset) as? Int ?? 0
-        self.neonModeRaw = defaults.object(forKey: Keys.neonMode) as? Int ?? 0
+        self.neonPresetRaw = max(0, min(defaults.object(forKey: Keys.neonPreset) as? Int ?? 0, 2))
+        self.neonModeRaw = max(0, min(defaults.object(forKey: Keys.neonMode) as? Int ?? 0, 2))
     }
 
+    /// Synchronous flush: cancels any pending coalesced write and writes
+    /// all keys now. Safe to call from applicationWillTerminate.
     func save() {
+        savePending = false
+        writeAll()
+    }
+
+    private func scheduleSave() {
+        guard !savePending else { return }
+        savePending = true
+        DispatchQueue.main.async { [weak self] in
+            // The main dispatch queue is the MainActor executor.
+            MainActor.assumeIsolated {
+                guard let self, self.savePending else { return }
+                self.savePending = false
+                self.writeAll()
+            }
+        }
+    }
+
+    private func writeAll() {
         defaults.set(isLightOn, forKey: Keys.isLightOn)
         defaults.set(brightness, forKey: Keys.brightness)
         defaults.set(colorTemperature, forKey: Keys.colorTemperature)
@@ -106,5 +155,11 @@ final class SettingsStore {
     private static func clamp<T: Comparable>(_ value: T, _ minValue: T, _ maxValue: T) -> T {
         min(max(value, minValue), maxValue)
     }
-}
 
+    /// Clamp that also rejects NaN/±∞ (e.g. a poisoned defaults value),
+    /// which plain min/max would pass through unchanged.
+    private static func sanitized(_ value: Double, fallback: Double,
+                                  _ minValue: Double, _ maxValue: Double) -> Double {
+        value.isFinite ? clamp(value, minValue, maxValue) : fallback
+    }
+}
